@@ -7,7 +7,13 @@
 //
 // Quick start:
 //
-//	client := wirelog.New(wirelog.Config{APIKey: "sk_your_key"})
+//	client, err := wirelog.New(wirelog.Config{
+//	    APIKey: "sk_your_key",
+//	    Host:   "https://wirelog.example.com",
+//	})
+//	if err != nil {
+//	    log.Fatal(err)
+//	}
 //	defer client.Close()
 //
 //	client.Track(wirelog.Event{
@@ -26,20 +32,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 )
 
 // Version is the client library version.
-const Version = "0.3.0"
+const Version = "0.4.0"
 
 const (
-	defaultHost          = "https://api.wirelog.ai"
 	defaultBatchSize     = 10
 	defaultFlushInterval = 2 * time.Second
 	defaultQueueSize     = 10000
@@ -50,12 +55,17 @@ const (
 	retryBaseDelay  = 1 * time.Second
 	maxRetryDelay   = 30 * time.Second
 	maxBatchAPISize = 2000
-	maxResponseBody = 1 << 20 // 1 MB
+	maxResponseBody = 64 << 10 // for everything but query results
+	maxQueryResult  = 32 << 20 // the server's largest result
 )
 
 // Sentinel errors.
 var (
-	// ErrClosed is returned when an operation is attempted on a closed client.
+	// ErrNoHost is returned by New when neither Config.Host nor WIRELOG_HOST is set.
+	ErrNoHost = errors.New("wirelog: host is required: set Config.Host or WIRELOG_HOST to your WireLog server's URL")
+
+	// ErrClosed is passed to OnError when an event is dropped because Track was
+	// called after Close.
 	ErrClosed = errors.New("wirelog: client is closed")
 
 	// ErrQueueFull is passed to OnError when an event is dropped because the
@@ -69,9 +79,18 @@ var (
 	// ErrPayloadTooLarge is passed to OnError when an event's serialized JSON
 	// exceeds the configured per-event size cap (default 64 KiB).
 	ErrPayloadTooLarge = errors.New("wirelog: event dropped (payload too large)")
+
+	// ErrCloseTimeout is returned by Close when buffered events are still
+	// unsent after 10 seconds.
+	ErrCloseTimeout = errors.New("wirelog: close timed out with unsent events")
+
+	// ErrResultTooLarge is returned by Query for a result over 32 MiB.
+	ErrResultTooLarge = errors.New("wirelog: query result is larger than 32 MiB")
 )
 
 // APIError is returned when the WireLog API responds with a non-2xx status.
+// The client doesn't follow redirects, because that would send the API key to
+// another address, so a 3xx status is an error too.
 // RetryAfter is set to the parsed Retry-After header duration on 429 responses
 // (zero if absent or unparseable).
 type APIError struct {
@@ -90,7 +109,7 @@ type Config struct {
 	// Falls back to WIRELOG_API_KEY env var if empty.
 	APIKey string
 
-	// Host is the API base URL. Defaults to https://api.wirelog.ai.
+	// Host is your WireLog server's URL. Required unless Disabled is set.
 	// Falls back to WIRELOG_HOST env var if empty.
 	Host string
 
@@ -117,7 +136,7 @@ type Config struct {
 	OnError func(error)
 
 	// Disabled disables all tracking. Track() becomes a no-op.
-	// Query and Identify still work. Useful for test environments.
+	// Query and Identify still work when Host is set. Useful for test environments.
 	Disabled bool
 
 	// RateLimit configures per-client-instance burst and sustained limits,
@@ -197,28 +216,31 @@ func WithOffset(offset int) QueryOption {
 type Client struct {
 	cfg        Config
 	httpClient *http.Client
-	queue      chan Event
+	queue      chan json.RawMessage // serialized in Track, so callers may reuse their maps
 	flushCh    chan chan error
+	closing    chan struct{}
 	stopped    chan struct{}
 	closed     atomic.Bool
-	wg         sync.WaitGroup
 	limiter    *rateLimiter
 	now        func() time.Time // override for tests; defaults to time.Now
+
+	closeTimeout time.Duration
 }
 
 // New creates a new WireLog client and starts a background flush worker.
 // Call Close() when done to flush remaining events and release resources.
-func New(cfg Config) *Client {
+// It returns ErrNoHost when no host is configured and the client is not disabled.
+func New(cfg Config) (*Client, error) {
 	if cfg.APIKey == "" {
 		cfg.APIKey = os.Getenv("WIRELOG_API_KEY")
 	}
 	if cfg.Host == "" {
 		cfg.Host = os.Getenv("WIRELOG_HOST")
-		if cfg.Host == "" {
-			cfg.Host = defaultHost
-		}
 	}
 	cfg.Host = strings.TrimRight(cfg.Host, "/")
+	if cfg.Host == "" && !cfg.Disabled {
+		return nil, ErrNoHost
+	}
 
 	if cfg.BatchSize <= 0 {
 		cfg.BatchSize = defaultBatchSize
@@ -236,32 +258,28 @@ func New(cfg Config) *Client {
 		cfg.HTTPTimeout = defaultHTTPTimeout
 	}
 	c := &Client{
-		cfg:        cfg,
-		httpClient: &http.Client{Timeout: cfg.HTTPTimeout},
-		queue:      make(chan Event, cfg.QueueSize),
-		flushCh:    make(chan chan error, 1),
-		stopped:    make(chan struct{}),
-		now:        time.Now,
+		cfg: cfg,
+		httpClient: &http.Client{
+			Timeout: cfg.HTTPTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		queue:   make(chan json.RawMessage, cfg.QueueSize),
+		flushCh: make(chan chan error, 1),
+		closing: make(chan struct{}),
+		stopped: make(chan struct{}),
+		now:     time.Now,
+
+		closeTimeout: defaultCloseTimeout,
 	}
 	c.limiter = newRateLimiter(cfg.RateLimit, c.now)
 
 	if !cfg.Disabled {
-		c.wg.Add(1)
 		go c.worker()
 	}
 
-	return c
-}
-
-// newWithClock is a test helper that constructs a client with an injectable
-// clock used for both event timestamps and rate-limiter timing.
-func newWithClock(cfg Config, now func() time.Time) *Client {
-	c := New(cfg)
-	if now != nil {
-		c.now = now
-		c.limiter = newRateLimiter(cfg.RateLimit, now)
-	}
-	return c
+	return c, nil
 }
 
 // RateLimitStats returns a snapshot of rate-limiter drop counters.
@@ -275,11 +293,16 @@ func (c *Client) RateLimitStats() RateLimitStats {
 // configured) when any of the following apply:
 //   - the per-client-instance rate limiter rejects it (burst or sustained);
 //   - its serialized JSON exceeds the configured per-event size cap;
-//   - the internal buffer is at capacity.
+//   - the internal buffer is at capacity;
+//   - the client is closed.
 //
 // Track auto-generates insert_id and time if not set on the event.
 func (c *Client) Track(event Event) {
-	if c.cfg.Disabled || c.closed.Load() {
+	if c.cfg.Disabled {
+		return
+	}
+	if c.closed.Load() {
+		c.reportError(ErrClosed)
 		return
 	}
 
@@ -300,18 +323,18 @@ func (c *Client) Track(event Event) {
 	}
 
 	// L5: per-event payload size cap. Check after enrichment so we measure
-	// the true wire size, but reject before queueing.
-	if maxBytes := c.limiter.MaxEventBytes(); maxBytes > 0 {
-		body, err := json.Marshal(event)
-		if err != nil || len(body) > maxBytes {
-			c.limiter.recordPayloadDrop()
-			c.reportError(ErrPayloadTooLarge)
-			return
-		}
+	// the true wire size, but reject before queueing. An event that can't be
+	// serialized is dropped here too, or it would cost its whole batch.
+	body, err := json.Marshal(event)
+	maxBytes := c.limiter.MaxEventBytes()
+	if err != nil || (maxBytes > 0 && len(body) > maxBytes) {
+		c.limiter.recordPayloadDrop()
+		c.reportError(ErrPayloadTooLarge)
+		return
 	}
 
 	select {
-	case c.queue <- event:
+	case c.queue <- body:
 	default:
 		c.reportError(ErrQueueFull)
 	}
@@ -344,8 +367,9 @@ func (c *Client) Flush(ctx context.Context) error {
 }
 
 // Close flushes remaining events and stops the background worker.
-// It blocks until all events are sent or a 10-second timeout elapses.
-// After Close returns, Track() calls are silently dropped.
+// It blocks until all events are sent, or returns ErrCloseTimeout after 10
+// seconds, while sending goes on in the background. After Close returns,
+// Track() calls are silently dropped.
 // Close is idempotent — subsequent calls return nil immediately.
 func (c *Client) Close() error {
 	if !c.closed.CompareAndSwap(false, true) {
@@ -356,10 +380,15 @@ func (c *Client) Close() error {
 		return nil
 	}
 
-	// Close the queue to signal the worker to drain and exit.
-	close(c.queue)
-	c.wg.Wait()
-	return nil
+	// Signal the worker to drain and exit. The queue stays open, because a
+	// Track call that is under way would panic on a closed one.
+	close(c.closing)
+	select {
+	case <-c.stopped:
+		return nil
+	case <-time.After(c.closeTimeout):
+		return ErrCloseTimeout
+	}
 }
 
 // Query runs a pipe DSL query synchronously and returns the result.
@@ -378,7 +407,7 @@ func (c *Client) Query(ctx context.Context, q string, opts ...QueryOption) (any,
 		"offset": cfg.Offset,
 	}
 
-	return c.post(ctx, "/query", body)
+	return c.post(ctx, "/query", body, maxQueryResult)
 }
 
 // Identify binds a device to a user and/or sets profile properties.
@@ -391,7 +420,7 @@ func (c *Client) Identify(ctx context.Context, params IdentifyParams) (*Identify
 		return nil, fmt.Errorf("%w: %s", ErrRateLimited, reason)
 	}
 
-	result, err := c.post(ctx, "/identify", params)
+	result, err := c.post(ctx, "/identify", params, maxResponseBody)
 	if err != nil {
 		return nil, err
 	}
@@ -411,7 +440,6 @@ func (c *Client) Identify(ctx context.Context, params IdentifyParams) (*Identify
 // --- Background worker ---
 
 func (c *Client) worker() {
-	defer c.wg.Done()
 	defer close(c.stopped)
 	defer func() {
 		if r := recover(); r != nil {
@@ -419,7 +447,7 @@ func (c *Client) worker() {
 		}
 	}()
 
-	batch := make([]Event, 0, c.cfg.BatchSize)
+	batch := make([]json.RawMessage, 0, c.cfg.BatchSize)
 	ticker := time.NewTicker(c.cfg.FlushInterval)
 	defer ticker.Stop()
 
@@ -428,18 +456,18 @@ func (c *Client) worker() {
 			return
 		}
 		toSend := batch
-		batch = make([]Event, 0, c.cfg.BatchSize)
+		batch = make([]json.RawMessage, 0, c.cfg.BatchSize)
 		c.sendBatchWithRetry(toSend)
 	}
 
 	for {
 		select {
-		case event, ok := <-c.queue:
-			if !ok {
-				// Channel closed by Close() — drain and exit.
-				flush()
-				return
-			}
+		case <-c.closing:
+			c.drainQueue(&batch)
+			flush()
+			return
+
+		case event := <-c.queue:
 			batch = append(batch, event)
 			if len(batch) >= c.cfg.BatchSize {
 				flush()
@@ -457,17 +485,14 @@ func (c *Client) worker() {
 	}
 }
 
-func (c *Client) drainQueue(batch *[]Event) {
+func (c *Client) drainQueue(batch *[]json.RawMessage) {
 	for {
 		select {
-		case event, ok := <-c.queue:
-			if !ok {
-				return
-			}
+		case event := <-c.queue:
 			*batch = append(*batch, event)
 			if len(*batch) >= c.cfg.BatchSize {
 				toSend := *batch
-				*batch = make([]Event, 0, c.cfg.BatchSize)
+				*batch = make([]json.RawMessage, 0, c.cfg.BatchSize)
 				c.sendBatchWithRetry(toSend)
 			}
 		default:
@@ -479,10 +504,10 @@ func (c *Client) drainQueue(batch *[]Event) {
 // --- HTTP transport ---
 
 type trackPayload struct {
-	Events []Event `json:"events"`
+	Events []json.RawMessage `json:"events"`
 }
 
-func (c *Client) sendBatchWithRetry(events []Event) {
+func (c *Client) sendBatchWithRetry(events []json.RawMessage) {
 	for attempt := range maxRetries + 1 {
 		err := c.sendBatch(events)
 		if err == nil {
@@ -514,7 +539,7 @@ func (c *Client) sendBatchWithRetry(events []Event) {
 	}
 }
 
-func (c *Client) sendBatch(events []Event) error {
+func (c *Client) sendBatch(events []json.RawMessage) error {
 	payload := trackPayload{Events: events}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -539,20 +564,38 @@ func (c *Client) sendBatch(events []Event) error {
 	}
 	defer resp.Body.Close()
 
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody))
-
-	if resp.StatusCode >= http.StatusBadRequest {
-		return &APIError{
-			StatusCode: resp.StatusCode,
-			Body:       string(respBody),
-			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), c.now()),
-		}
+	err = c.checkStatus(resp)
+	if err == nil {
+		// Read to the end, or the next batch needs a new connection. The events are
+		// stored, so it doesn't matter when this fails.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseBody))
 	}
-
-	return nil
+	return err
 }
 
-func (c *Client) post(ctx context.Context, path string, body any) (any, error) {
+// checkStatus returns an APIError unless the server accepted the request.
+func (c *Client) checkStatus(resp *http.Response) error {
+	if resp.StatusCode < http.StatusMultipleChoices {
+		return nil
+	}
+
+	apiErr := &APIError{
+		StatusCode: resp.StatusCode,
+		RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), c.now()),
+	}
+	if resp.StatusCode < http.StatusBadRequest {
+		apiErr.Body = "the server redirects to another address; set Host to the final address"
+		return apiErr
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody))
+	apiErr.Body = string(body)
+	return apiErr
+}
+
+func (c *Client) post(ctx context.Context, path string, body any, maxBytes int64) (any, error) {
+	if c.cfg.Host == "" {
+		return nil, ErrNoHost
+	}
 	data, err := json.Marshal(body)
 	if err != nil {
 		return nil, fmt.Errorf("wirelog: marshal request: %w", err)
@@ -573,14 +616,15 @@ func (c *Client) post(ctx context.Context, path string, body any) (any, error) {
 	}
 	defer resp.Body.Close()
 
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody))
-
-	if resp.StatusCode >= http.StatusBadRequest {
-		return nil, &APIError{
-			StatusCode: resp.StatusCode,
-			Body:       string(respBody),
-			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), c.now()),
-		}
+	if statusErr := c.checkStatus(resp); statusErr != nil {
+		return nil, statusErr
+	}
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("wirelog: read response: %w", err)
+	}
+	if int64(len(respBody)) > maxBytes {
+		return nil, ErrResultTooLarge
 	}
 
 	contentType := resp.Header.Get("Content-Type")
@@ -613,7 +657,7 @@ func parseRetryAfter(header string, now time.Time) time.Duration {
 		if seconds <= 0 {
 			return 0
 		}
-		return time.Duration(seconds) * time.Second
+		return time.Duration(min(seconds, math.MaxInt32)) * time.Second
 	}
 	if when, err := http.ParseTime(header); err == nil {
 		delta := when.Sub(now)
@@ -626,9 +670,11 @@ func parseRetryAfter(header string, now time.Time) time.Duration {
 }
 
 func (c *Client) reportError(err error) {
-	if c.cfg.OnError != nil {
-		c.cfg.OnError(err)
+	if c.cfg.OnError == nil {
+		return
 	}
+	defer func() { _ = recover() }() // a panic there must not end the sender
+	c.cfg.OnError(err)
 }
 
 func generateInsertID() string {

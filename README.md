@@ -2,6 +2,8 @@
 
 [WireLog](https://wirelog.ai) analytics client for Go. **Zero dependencies** — stdlib only.
 
+> **Release copy:** This repository is copied from [`clients/go`](https://github.com/wirelogai/wirelog/tree/main/clients/go) in the WireLog repository. Please open issues and pull requests there.
+
 > Headless alternative to PostHog, Amplitude, and Mixpanel — designed for agents instead of dashboards.
 
 ## Install
@@ -23,9 +25,13 @@ import (
 )
 
 func main() {
-	client := wirelog.New(wirelog.Config{
+	client, err := wirelog.New(wirelog.Config{
 		APIKey: "sk_your_secret_key",
+		Host:   "https://wirelog.example.com", // your WireLog server
 	})
+	if err != nil {
+		panic(err)
+	}
 	defer client.Close() // flushes remaining events
 
 	// Track events — non-blocking, batched automatically
@@ -44,7 +50,7 @@ func main() {
 
 	// Identify a user (bind device → user, set profile)
 	_, err = client.Identify(context.Background(), wirelog.IdentifyParams{
-		UserID:         "alice@acme.org",
+		UserID:         "alice@example.com",
 		DeviceID:       "dev_abc",
 		UserProperties: map[string]any{"plan": "pro"},
 	})
@@ -61,7 +67,8 @@ This client is designed to **never break your application**:
 - **Non-blocking**: `Track()` enqueues events and returns immediately — it never makes HTTP calls on the caller's goroutine
 - **Bounded memory**: Internal queue has a fixed capacity (default 10,000). When full, new events are dropped rather than causing OOM
 - **Rate-limited by default**: A per-instance token bucket and rolling windows protect against hot-loop bugs (see [Rate limiting](#rate-limiting))
-- **Graceful shutdown**: `Close()` flushes all remaining events before returning
+- **Graceful shutdown**: `Close()` flushes remaining events, for at most 10 seconds
+- **Your key stays with your server**: Redirects are never followed; one is an error that asks for the final address
 - **Automatic batching**: Events are sent in batches (default 10 per batch, or every 2 seconds)
 - **Retry with backoff**: Transient failures (429, 5xx) are retried up to 3 times with exponential backoff. Honours the server's `Retry-After` header on 429.
 - **Panic recovery**: The background worker recovers from panics and reports them via `OnError`
@@ -70,14 +77,14 @@ This client is designed to **never break your application**:
 ## Configuration
 
 ```go
-client := wirelog.New(wirelog.Config{
+client, err := wirelog.New(wirelog.Config{
     // Required: API key (pk_, sk_, or aat_).
     // Falls back to WIRELOG_API_KEY env var.
     APIKey: "sk_...",
 
-    // API base URL. Default: https://api.wirelog.ai
+    // Required: your WireLog server. New returns ErrNoHost without one.
     // Falls back to WIRELOG_HOST env var.
-    Host: "https://api.wirelog.ai",
+    Host: "https://wirelog.example.com",
 
     // Max events per batch request. Default: 10, max: 2000.
     BatchSize: 10,
@@ -111,13 +118,16 @@ client := wirelog.New(wirelog.Config{
         MaxEventBytes:   65536, // 64 KiB per event
     },
 })
+if err != nil {
+    log.Fatal(err)
+}
 defer client.Close()
 ```
 
 ## Rate limiting
 
 Every client instance enforces a layered rate limit so a hot loop or
-runaway code path can't trash your application or our backend:
+runaway code path can't trash your application or the WireLog server:
 
 | Layer | Default | What it catches |
 |---|---|---|
@@ -185,7 +195,7 @@ err := client.Flush(ctx)
 
 ### `client.Close()`
 
-Flush remaining events and stop the background worker. Blocks until done (10s timeout). Idempotent.
+Flush remaining events and stop the background worker. Blocks until done, or returns `ErrCloseTimeout` after 10 seconds. Idempotent.
 
 ### `client.Query(ctx, q, opts...)`
 
@@ -208,7 +218,7 @@ Bind a device to a user and/or set profile properties.
 
 ```go
 result, err := client.Identify(ctx, wirelog.IdentifyParams{
-    UserID:   "alice@acme.org",
+    UserID:   "alice@example.com",
     DeviceID: "dev_123",
     UserPropertyOps: &wirelog.UserPropertyOps{
         Set:     map[string]any{"plan": "pro"},
@@ -224,8 +234,9 @@ result, err := client.Identify(ctx, wirelog.IdentifyParams{
 `Track()` never returns errors — it's fire-and-forget by design. Background errors are reported via the `OnError` callback:
 
 ```go
-client := wirelog.New(wirelog.Config{
+client, err := wirelog.New(wirelog.Config{
     APIKey: "sk_...",
+    Host:   "https://wirelog.example.com",
     OnError: func(err error) {
         var apiErr *wirelog.APIError
         if errors.As(err, &apiErr) {
@@ -243,7 +254,7 @@ client := wirelog.New(wirelog.Config{
 })
 ```
 
-`Query()` and `Identify()` are synchronous and return errors directly.
+`Query()` and `Identify()` are synchronous and return errors directly. A query result over 32 MiB is `ErrResultTooLarge`; use a smaller `WithLimit` and pages.
 
 ## Zero Dependencies
 
@@ -252,6 +263,6 @@ This library uses only the Go standard library (`net/http`, `encoding/json`, `cr
 ## Learn More
 
 - [WireLog](https://wirelog.ai) — headless analytics for agents and LLMs
-- [Why WireLog vs PostHog/Amplitude](https://docs.wirelog.ai/guides/vs-posthog/) — comparison guide
+- [Coming from PostHog, Amplitude, or Mixpanel](https://docs.wirelog.ai/guides/migration/)
 - [Query language docs](https://docs.wirelog.ai/query-language/overview/)
 - [API reference](https://docs.wirelog.ai/reference/api/)

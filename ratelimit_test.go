@@ -683,7 +683,7 @@ func TestClientIdentifyHonoursRateLimiter(t *testing.T) {
 // --- New defaults verification ---
 
 func TestNewAppliesRateLimitDefaults(t *testing.T) {
-	c := New(Config{APIKey: "sk_test", Disabled: true})
+	c := mustNew(Config{APIKey: "sk_test", Disabled: true})
 	defer c.Close()
 
 	if c.limiter == nil {

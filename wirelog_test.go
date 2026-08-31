@@ -1,12 +1,16 @@
 package wirelog
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -109,7 +113,16 @@ func testClient(url string, opts ...func(*Config)) *Client {
 	for _, opt := range opts {
 		opt(&cfg)
 	}
-	return New(cfg)
+	return mustNew(cfg)
+}
+
+// mustNew panics on a configuration error, which no test using it expects.
+func mustNew(cfg Config) *Client {
+	c, err := New(cfg)
+	if err != nil {
+		panic(err)
+	}
+	return c
 }
 
 // --- Tests ---
@@ -359,7 +372,7 @@ func TestDisabledClientIsNoOp(t *testing.T) {
 	m := newMockServer()
 	defer m.close()
 
-	c := New(Config{
+	c := mustNew(Config{
 		APIKey:   "sk_test",
 		Host:     m.url(),
 		Disabled: true,
@@ -393,7 +406,7 @@ func TestQueueFullDropsEvent(t *testing.T) {
 				}
 			},
 		},
-		queue:   make(chan Event, 2),
+		queue:   make(chan json.RawMessage, 2),
 		limiter: newRateLimiter(RateLimitConfig{Disabled: true}, time.Now),
 		now:     time.Now,
 	}
@@ -514,7 +527,7 @@ func TestIdentifySendsRequest(t *testing.T) {
 	defer c.Close()
 
 	result, err := c.Identify(context.Background(), IdentifyParams{
-		UserID:         "alice@acme.org",
+		UserID:         "alice@example.com",
 		DeviceID:       "dev_123",
 		UserProperties: map[string]any{"plan": "pro"},
 	})
@@ -529,8 +542,8 @@ func TestIdentifySendsRequest(t *testing.T) {
 	if reqs[0].Path != "/identify" {
 		t.Errorf("expected path /identify, got %s", reqs[0].Path)
 	}
-	if reqs[0].Body["user_id"] != "alice@acme.org" {
-		t.Errorf("expected user_id alice@acme.org, got %v", reqs[0].Body["user_id"])
+	if reqs[0].Body["user_id"] != "alice@example.com" {
+		t.Errorf("expected user_id alice@example.com, got %v", reqs[0].Body["user_id"])
 	}
 }
 
@@ -544,7 +557,7 @@ func TestIdentifyWithPropertyOps(t *testing.T) {
 	defer c.Close()
 
 	_, err := c.Identify(context.Background(), IdentifyParams{
-		UserID: "bob@acme.org",
+		UserID: "bob@example.com",
 		UserPropertyOps: &UserPropertyOps{
 			Set:     map[string]any{"plan": "enterprise"},
 			SetOnce: map[string]any{"signup_source": "sales"},
@@ -756,12 +769,9 @@ func TestQueryContextCancellation(t *testing.T) {
 }
 
 func TestDefaultConfig(t *testing.T) {
-	c := New(Config{APIKey: "sk_test", Disabled: true})
+	c := mustNew(Config{APIKey: "sk_test", Disabled: true})
 	defer c.Close()
 
-	if c.cfg.Host != defaultHost {
-		t.Errorf("expected default host %s, got %s", defaultHost, c.cfg.Host)
-	}
 	if c.cfg.BatchSize != defaultBatchSize {
 		t.Errorf("expected default batch size %d, got %d", defaultBatchSize, c.cfg.BatchSize)
 	}
@@ -777,7 +787,7 @@ func TestDefaultConfig(t *testing.T) {
 }
 
 func TestBatchSizeCappedAtAPIMax(t *testing.T) {
-	c := New(Config{APIKey: "sk_test", BatchSize: 5000, Disabled: true})
+	c := mustNew(Config{APIKey: "sk_test", BatchSize: 5000, Disabled: true})
 	defer c.Close()
 
 	if c.cfg.BatchSize != maxBatchAPISize {
@@ -785,11 +795,32 @@ func TestBatchSizeCappedAtAPIMax(t *testing.T) {
 	}
 }
 
+func TestHostIsRequired(t *testing.T) {
+	t.Setenv("WIRELOG_HOST", "")
+	c, err := New(Config{APIKey: "sk_test"})
+	if !errors.Is(err, ErrNoHost) || c != nil {
+		t.Fatalf("New without a host = %v, %v; want ErrNoHost", c, err)
+	}
+
+	disabled := mustNew(Config{APIKey: "sk_test", Disabled: true})
+	_, err = disabled.Query(context.Background(), "* | count")
+	if !errors.Is(err, ErrNoHost) {
+		t.Fatalf("Query without a host = %v; want ErrNoHost", err)
+	}
+
+	t.Setenv("WIRELOG_HOST", "https://wirelog.example.com/")
+	fromEnv := mustNew(Config{APIKey: "sk_test"})
+	defer fromEnv.Close()
+	if fromEnv.cfg.Host != "https://wirelog.example.com" {
+		t.Fatalf("host from the environment = %q", fromEnv.cfg.Host)
+	}
+}
+
 func TestHostTrailingSlashStripped(t *testing.T) {
-	c := New(Config{APIKey: "sk_test", Host: "https://api.wirelog.ai/", Disabled: true})
+	c := mustNew(Config{APIKey: "sk_test", Host: "https://wirelog.example.com/", Disabled: true})
 	defer c.Close()
 
-	if c.cfg.Host != "https://api.wirelog.ai" {
+	if c.cfg.Host != "https://wirelog.example.com" {
 		t.Errorf("expected trailing slash stripped, got %s", c.cfg.Host)
 	}
 }
@@ -886,5 +917,191 @@ func TestGenerateInsertID(t *testing.T) {
 	}
 	if len(id1) != 32 {
 		t.Errorf("expected 32-char hex ID, got %d chars: %s", len(id1), id1)
+	}
+}
+
+// newWithClock is a test helper that constructs a client with an injectable
+// clock used for both event timestamps and rate-limiter timing.
+func newWithClock(cfg Config, now func() time.Time) *Client {
+	c := mustNew(cfg)
+	if now != nil {
+		c.now = now
+		c.limiter = newRateLimiter(cfg.RateLimit, now)
+	}
+	return c
+}
+
+func TestNeverFollowsARedirectWithTheKey(t *testing.T) {
+	var followed atomic.Int32
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		followed.Add(1)
+	}))
+	defer elsewhere.Close()
+	server := httptest.NewServer(http.RedirectHandler(elsewhere.URL, http.StatusTemporaryRedirect))
+	defer server.Close()
+
+	reported := make(chan error, 1)
+	c := testClient(server.URL, func(cfg *Config) { cfg.OnError = func(err error) { reported <- err } })
+	defer c.Close()
+	c.Track(Event{EventType: "signup"})
+	if err := c.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	_, queryErr := c.Query(context.Background(), "* | count")
+
+	close(reported)
+	for _, err := range []error{<-reported, queryErr} {
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusTemporaryRedirect ||
+			!strings.Contains(apiErr.Body, "final address") {
+			t.Errorf("got %v, want an explained redirect error", err)
+		}
+	}
+	if n := followed.Load(); n != 0 {
+		t.Errorf("the key went to the other address %d times", n)
+	}
+}
+
+func TestQueryResultIsWholeOrAnError(t *testing.T) {
+	size := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(bytes.Repeat([]byte("x"), size))
+	}))
+	defer server.Close()
+	c := testClient(server.URL)
+	defer c.Close()
+
+	size = 3 << 20
+	got, err := c.Query(context.Background(), "* | list")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text, ok := got.(string); !ok || len(text) != size {
+		t.Errorf("got %d of %d bytes", len(text), size)
+	}
+
+	size = maxQueryResult + 1
+	_, err = c.Query(context.Background(), "* | list")
+	if !errors.Is(err, ErrResultTooLarge) {
+		t.Errorf("got %v, want ErrResultTooLarge", err)
+	}
+}
+
+func TestOneUnsendableEventDoesNotCostTheOthers(t *testing.T) {
+	ms := newMockServer()
+	defer ms.server.Close()
+	c := testClient(ms.server.URL, func(cfg *Config) { cfg.RateLimit.Disabled = true })
+	defer c.Close()
+
+	c.Track(Event{EventType: "bad", EventProperties: map[string]any{"n": math.NaN()}})
+	props := map[string]any{"n": 1}
+	c.Track(Event{EventType: "good", EventProperties: props})
+	props["n"] = math.NaN()
+	if err := c.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	if n := ms.requestCount(); n != 1 {
+		t.Errorf("sent %d requests, want 1", n)
+	}
+	if n := c.RateLimitStats().DroppedPayloadSize; n != 1 {
+		t.Errorf("counted %d drops, want 1", n)
+	}
+}
+
+func TestTrackDuringCloseDoesNotPanic(t *testing.T) {
+	ms := newMockServer()
+	defer ms.server.Close()
+	for range 50 {
+		c := testClient(ms.server.URL, func(cfg *Config) { cfg.QueueSize = 10 })
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for !c.closed.Load() {
+					c.Track(Event{EventType: "x"})
+				}
+				c.Track(Event{EventType: "x"})
+			}()
+		}
+		time.Sleep(time.Millisecond)
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		wg.Wait()
+	}
+}
+
+func TestCloseEndsWhenTheServerDoesNotAnswer(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
+	defer server.Close()
+	defer close(release)
+	c := testClient(server.URL)
+	c.closeTimeout = 20 * time.Millisecond
+	c.Track(Event{EventType: "x"})
+	if err := c.Close(); !errors.Is(err, ErrCloseTimeout) {
+		t.Errorf("got %v, want ErrCloseTimeout", err)
+	}
+}
+
+func TestOnErrorPanicKeepsTheSender(t *testing.T) {
+	var sent atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if sent.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write([]byte(`{"accepted":1}`))
+	}))
+	defer server.Close()
+	c := testClient(server.URL, func(cfg *Config) {
+		cfg.BatchSize = 1
+		cfg.OnError = func(error) { panic("the application's mistake") }
+	})
+	c.Track(Event{EventType: "refused"})
+	c.Track(Event{EventType: "accepted"})
+	_ = c.Close()
+	if got := sent.Load(); got != 2 {
+		t.Fatalf("%d requests, want 2", got)
+	}
+}
+
+func TestTrackAfterCloseIsReported(t *testing.T) {
+	var reported error
+	c := testClient("http://127.0.0.1:1", func(cfg *Config) { cfg.OnError = func(err error) { reported = err } })
+	_ = c.Close()
+	c.Track(Event{EventType: "late"})
+	if !errors.Is(reported, ErrClosed) {
+		t.Fatalf("reported %v, want ErrClosed", reported)
+	}
+}
+
+func TestBatchesShareAConnection(t *testing.T) {
+	var connections atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// The body arrives after the headers, as through a proxy.
+		_ = http.NewResponseController(w).Flush()
+		time.Sleep(5 * time.Millisecond)
+		_, _ = w.Write([]byte(`{"accepted":1}`))
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
+	server.Start()
+	defer server.Close()
+	c := testClient(server.URL)
+	defer c.Close()
+	for range 5 {
+		c.Track(Event{EventType: "x"})
+		if err := c.Flush(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := connections.Load(); got != 1 {
+		t.Errorf("5 batches used %d connections, want 1", got)
 	}
 }
